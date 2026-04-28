@@ -1,0 +1,40 @@
+name: Daily Tender Digest
+
+on:
+  schedule:
+    # 03:00 UTC = 09:00 Asia/Almaty (UTC+6)
+    - cron: "0 3 * * *"
+  workflow_dispatch: {}
+
+jobs:
+  digest:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Configure git identity
+        run: |
+          git config user.name  "tender-watch-bot"
+          git config user.email "tender-watch-bot@users.noreply.github.com"
+
+      - name: Run daily digest
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID:   ${{ secrets.TELEGRAM_CHAT_ID }}
+          TZ: Asia/Almaty
+        run: python3 daily_digest.py
+
+      - name: Push updated last_run.txt
+        run: |
+          git push origin HEAD
