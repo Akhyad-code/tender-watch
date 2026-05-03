@@ -112,27 +112,30 @@ class AnnounceTableParser(HTMLParser):
     def _process_td(self, idx: int, text: str, href: str, link_text: str):
         row = self._current_row
         if idx == 0:
+            # td[0]: номер + лоты
+            m_num = re.match(r"([\w\d\-]+)", text)
+            row["numberAnno"] = m_num.group(1).strip() if m_num else ""
+            m_lots = re.search(r"Лотов\s*:\s*(\d+)", text)
+            row["countLots"] = int(m_lots.group(1)) if m_lots else 0
+        elif idx == 1:
+            # td[1]: ссылка (→ id + announceUrl), наименование, заказчик
             if href:
                 m = re.search(r"/ru/announce/index/(\d+)", href)
                 if m:
                     row["id"] = m.group(1)
                     row["announceUrl"] = BASE_URL + href
-            row["nameRu"] = link_text.strip() if link_text else text.split("Лотов")[0].strip()
-            m_lots = re.search(r"Лотов\s*:\s*(\d+)", text)
-            row["countLots"] = int(m_lots.group(1)) if m_lots else 0
-            m_num = re.match(r"([\w\d\-]+)\s+Лотов", text)
-            row["numberAnno"] = m_num.group(1).strip() if m_num else ""
+            row["nameRu"] = link_text.strip() if link_text else ""
             m_cust = re.search(r"Организатор\s*:\s*(.+?)(?:\s{2,}|$)", text)
             row["customerNameRu"] = m_cust.group(1).strip() if m_cust else ""
-        elif idx == 1:
-            row["tradeMethod"] = text
         elif idx == 2:
-            row["startDate"] = text
+            row["tradeMethod"] = text
         elif idx == 3:
-            row["endDate"] = text
+            row["startDate"] = text
         elif idx == 4:
-            row["totalSum"] = re.sub(r"[\s,\xa0  ]", "", text)
+            row["endDate"] = text
         elif idx == 5:
+            row["totalSum"] = re.sub(r"[\s\xa0 ,]", "", text)
+        elif idx == 6:
             row["status"] = text
 
     # -- SAX callbacks -------------------------------------------------------
@@ -172,6 +175,10 @@ class AnnounceTableParser(HTMLParser):
             return
 
         if not self._in_td:
+            return
+
+        if tag == "br":
+            self._td_buf += " "
             return
 
         if tag == "a":
