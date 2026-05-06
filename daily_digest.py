@@ -6,12 +6,10 @@ daily_digest.py — ежедневный мониторинг тендеров g
 
 import os
 import re
-import sys
 import time
 import json
 import urllib.request
 import urllib.error
-import urllib.parse
 import subprocess
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -120,7 +118,7 @@ class AnnounceTableParser(HTMLParser):
             row["nameRu"] = link_text.strip() if link_text else text.split("Лотов")[0].strip()
             m_lots = re.search(r"Лотов\s*:\s*(\d+)", text)
             row["countLots"] = int(m_lots.group(1)) if m_lots else 0
-            m_num = re.match(r"([\w\d\-]+)\s+Лотов", text)
+            m_num = re.match(r"(\d[\d\-]*)\s*Лотов", text)
             row["numberAnno"] = m_num.group(1).strip() if m_num else ""
             m_cust = re.search(r"Организатор\s*:\s*(.+?)(?:\s{2,}|$)", text)
             row["customerNameRu"] = m_cust.group(1).strip() if m_cust else ""
@@ -215,24 +213,6 @@ class AnnounceTableParser(HTMLParser):
             self._td_buf += data
             if self._in_announce_a:
                 self._link_text += data
-
-    def handle_entityref(self, name: str):
-        mapping = {"nbsp": " ", "amp": "&", "lt": "<", "gt": ">", "quot": '"'}
-        ch = mapping.get(name, "")
-        if self._in_td and ch:
-            self._td_buf += ch
-            if self._in_announce_a:
-                self._link_text += ch
-
-    def handle_charref(self, name: str):
-        if self._in_td:
-            try:
-                ch = chr(int(name[1:], 16) if name.startswith("x") else int(name))
-                self._td_buf += ch
-                if self._in_announce_a:
-                    self._link_text += ch
-            except ValueError:
-                pass
 
 
 # ---------------------------------------------------------------------------
@@ -340,7 +320,7 @@ def collect_tenders(window_from: datetime, window_to: datetime):
             # Таблица пустая или структура изменилась
             if page_num == 1:
                 # Сохраним debug.html
-                debug_path = os.path.join(os.path.dirname(__file__), "debug.html")
+                debug_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "debug.html")
                 with open(debug_path, "w", encoding="utf-8") as f:
                     f.write(html[:2000])
                 send_telegram(
@@ -475,7 +455,6 @@ def build_category_block(
     if not rows:
         return ""
     lines = [f"<b>{icon} {label} — {len(rows)}</b>"]
-    deadline_48h = now + timedelta(hours=48)
     for i, row in enumerate(rows, 1):
         name = html_escape(row.get("nameRu", "—"))
         customer = html_escape(row.get("customerNameRu", "—"))
