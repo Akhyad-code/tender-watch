@@ -77,12 +77,6 @@ CONSUMABLE_ONLY_KEYWORDS = {"картридж", "тонер", "бумага"}
 class AnnounceTableParser(HTMLParser):
     """Парсит HTML-страницу goszakup и извлекает строки таблицы объявлений."""
 
-    # HTML void elements — не имеют закрывающего тега
-    VOID_TAGS = frozenset([
-        "area", "base", "br", "col", "embed", "hr", "img", "input",
-        "link", "meta", "param", "source", "track", "wbr",
-    ])
-
     def __init__(self):
         super().__init__()
         self.rows: list[dict] = []
@@ -470,12 +464,10 @@ def build_category_block(
     label: str,
     icon: str,
     rows: list[dict],
-    now: datetime,
 ) -> str:
     if not rows:
         return ""
     lines = [f"<b>{icon} {label} — {len(rows)}</b>"]
-    deadline_48h = now + timedelta(hours=48)
     for i, row in enumerate(rows, 1):
         name = html_escape(row.get("nameRu", "—"))
         customer = html_escape(row.get("customerNameRu", "—"))
@@ -498,8 +490,6 @@ def build_category_block(
 
 def build_messages(
     date_label: str,
-    window_from: datetime,
-    window_to: datetime,
     construction: list[dict],
     digital: list[dict],
     office: list[dict],
@@ -515,9 +505,9 @@ def build_messages(
     if truncated:
         header += "\n⚠ Выборка усечена: достигнут лимит 30 страниц."
 
-    construction_block = build_category_block("Строительство", "🏗", construction, now)
-    office_block = build_category_block("Оргтехника", "🖨", office, now)
-    digital_block = build_category_block("Цифровая техника", "💻", digital, now)
+    construction_block = build_category_block("Строительство", "🏗", construction)
+    office_block = build_category_block("Оргтехника", "🖨", office)
+    digital_block = build_category_block("Цифровая техника", "💻", digital)
 
     # Закрываются в ближайшие 48 часов
     deadline_48h = now + timedelta(hours=48)
@@ -610,7 +600,7 @@ def main():
         ])
     else:
         msgs = build_messages(
-            date_label, window_from, window_to,
+            date_label,
             construction, digital, office,
             total_processed, total_relevant, truncated, now,
         )
