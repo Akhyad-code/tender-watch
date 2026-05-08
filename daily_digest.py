@@ -77,12 +77,6 @@ CONSUMABLE_ONLY_KEYWORDS = {"картридж", "тонер", "бумага"}
 class AnnounceTableParser(HTMLParser):
     """Парсит HTML-страницу goszakup и извлекает строки таблицы объявлений."""
 
-    # HTML void elements — не имеют закрывающего тега
-    VOID_TAGS = frozenset([
-        "area", "base", "br", "col", "embed", "hr", "img", "input",
-        "link", "meta", "param", "source", "track", "wbr",
-    ])
-
     def __init__(self):
         super().__init__()
         self.rows: list[dict] = []
@@ -120,8 +114,8 @@ class AnnounceTableParser(HTMLParser):
             row["nameRu"] = link_text.strip() if link_text else text.split("Лотов")[0].strip()
             m_lots = re.search(r"Лотов\s*:\s*(\d+)", text)
             row["countLots"] = int(m_lots.group(1)) if m_lots else 0
-            m_num = re.match(r"([\w\d\-]+)\s+Лотов", text)
-            row["numberAnno"] = m_num.group(1).strip() if m_num else ""
+            m_num = re.match(r"([\w\d\-]+)", text)
+            row["numberAnno"] = m_num.group(1) if m_num else ""
             m_cust = re.search(r"Организатор\s*:\s*(.+?)(?:\s{2,}|$)", text)
             row["customerNameRu"] = m_cust.group(1).strip() if m_cust else ""
         elif idx == 1:
@@ -215,24 +209,6 @@ class AnnounceTableParser(HTMLParser):
             self._td_buf += data
             if self._in_announce_a:
                 self._link_text += data
-
-    def handle_entityref(self, name: str):
-        mapping = {"nbsp": " ", "amp": "&", "lt": "<", "gt": ">", "quot": '"'}
-        ch = mapping.get(name, "")
-        if self._in_td and ch:
-            self._td_buf += ch
-            if self._in_announce_a:
-                self._link_text += ch
-
-    def handle_charref(self, name: str):
-        if self._in_td:
-            try:
-                ch = chr(int(name[1:], 16) if name.startswith("x") else int(name))
-                self._td_buf += ch
-                if self._in_announce_a:
-                    self._link_text += ch
-            except ValueError:
-                pass
 
 
 # ---------------------------------------------------------------------------
