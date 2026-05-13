@@ -21,7 +21,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.12"
 
       - name: Configure git identity
         run: |
@@ -35,6 +35,6 @@ jobs:
           TZ: Asia/Almaty
         run: python3 daily_digest.py
 
-      - name: Push updated last_run.txt
+      - name: Push updated files
         run: |
           git push origin HEAD
