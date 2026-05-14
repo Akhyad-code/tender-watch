@@ -6,16 +6,13 @@ daily_digest.py — ежедневный мониторинг тендеров g
 
 import os
 import re
-import sys
 import time
 import json
 import urllib.request
 import urllib.error
-import urllib.parse
 import subprocess
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
-from html.parser import HTMLParser
 
 # ---------------------------------------------------------------------------
 # Конфигурация
@@ -71,168 +68,91 @@ DIGITAL_KEYWORDS = [
 CONSUMABLE_ONLY_KEYWORDS = {"картридж", "тонер", "бумага"}
 
 # ---------------------------------------------------------------------------
-# HTML-парсер таблицы объявлений
+# Парсер таблицы объявлений (regex-based)
+#
+# Реальная структура таблицы на goszakup.gov.kz (7 колонок):
+#   TD[0]: <strong>numberAnno</strong> + <small><b>Лотов:</b> N</small>
+#   TD[1]: <a href="/ru/announce/index/{id}">nameRu</a>
+#          + <small><b>Организатор:</b> customerNameRu</small>
+#   TD[2]: tradeMethod
+#   TD[3]: startDate  (дата<br>время)
+#   TD[4]: endDate    (дата<br>время)
+#   TD[5]: <strong>totalSum</strong>
+#   TD[6]: status
 # ---------------------------------------------------------------------------
 
-class AnnounceTableParser(HTMLParser):
-    """Парсит HTML-страницу goszakup и извлекает строки таблицы объявлений."""
+def _strip_tags(s: str) -> str:
+    return re.sub(r"<[^>]+>", "", s)
 
-    # HTML void elements — не имеют закрывающего тега
-    VOID_TAGS = frozenset([
-        "area", "base", "br", "col", "embed", "hr", "img", "input",
-        "link", "meta", "param", "source", "track", "wbr",
-    ])
 
-    def __init__(self):
-        super().__init__()
-        self.rows: list[dict] = []
-        self._in_tbody = False
-        self._tbody_count = 0   # сколько вложенных <tbody> открыто
-        self._in_tr = False
-        self._in_td = False
-        self._td_nest = 0       # вложенные <td> внутри текущего <td>
-        self._td_index = 0
-        self._current_row: dict = {}
-        self._td_buf = ""
-        self._href = ""
-        self._link_text = ""    # текст из <a href=announce> внутри td
-        self._in_announce_a = False
+def _clean(s: str) -> str:
+    return re.sub(r"\s+", " ", _strip_tags(s)).strip()
 
-    # -- helpers -------------------------------------------------------------
 
-    def _flush_td(self):
-        text = re.sub(r"\s+", " ", self._td_buf).strip()
-        self._process_td(self._td_index, text, self._href, self._link_text)
-        self._td_buf = ""
-        self._href = ""
-        self._link_text = ""
-        self._in_announce_a = False
-        self._td_index += 1
+def _clean_br(s: str) -> str:
+    """Replace <br> with space before stripping tags (for date+time cells)."""
+    s = re.sub(r"<br\s*/?>", " ", s, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", _strip_tags(s)).strip()
 
-    def _process_td(self, idx: int, text: str, href: str, link_text: str):
-        row = self._current_row
-        if idx == 0:
-            if href:
-                m = re.search(r"/ru/announce/index/(\d+)", href)
-                if m:
-                    row["id"] = m.group(1)
-                    row["announceUrl"] = BASE_URL + href
-            row["nameRu"] = link_text.strip() if link_text else text.split("Лотов")[0].strip()
-            m_lots = re.search(r"Лотов\s*:\s*(\d+)", text)
-            row["countLots"] = int(m_lots.group(1)) if m_lots else 0
-            m_num = re.match(r"([\w\d\-]+)\s+Лотов", text)
-            row["numberAnno"] = m_num.group(1).strip() if m_num else ""
-            m_cust = re.search(r"Организатор\s*:\s*(.+?)(?:\s{2,}|$)", text)
-            row["customerNameRu"] = m_cust.group(1).strip() if m_cust else ""
-        elif idx == 1:
-            row["tradeMethod"] = text
-        elif idx == 2:
-            row["startDate"] = text
-        elif idx == 3:
-            row["endDate"] = text
-        elif idx == 4:
-            row["totalSum"] = re.sub(r"[\s,\xa0  ]", "", text)
-        elif idx == 5:
-            row["status"] = text
 
-    # -- SAX callbacks -------------------------------------------------------
+def parse_announce_table(html: str) -> list[dict]:
+    """Extract announce rows from goszakup HTML; returns list of dicts."""
+    rows: list[dict] = []
 
-    def handle_starttag(self, tag: str, attrs):
-        attrs_dict = dict(attrs)
+    tr_re = re.compile(r"<tr\b[^>]*>(.*?)</tr>", re.DOTALL | re.IGNORECASE)
+    td_re = re.compile(r"<td\b[^>]*>(.*?)</td>", re.DOTALL | re.IGNORECASE)
+    link_re = re.compile(
+        r'<a\b[^>]*href="(/ru/announce/index/(\d+))"[^>]*>(.*?)</a>',
+        re.DOTALL | re.IGNORECASE,
+    )
 
-        if tag == "tbody":
-            self._tbody_count += 1
-            if self._tbody_count == 1:
-                self._in_tbody = True
-            return
+    for tr_m in tr_re.finditer(html):
+        tr_html = tr_m.group(1)
 
-        if not self._in_tbody:
-            return
+        link_m = link_re.search(tr_html)
+        if not link_m:
+            continue
 
-        if tag == "tr" and self._tbody_count == 1:
-            self._in_tr = True
-            self._current_row = {}
-            self._td_index = 0
-            return
+        href   = link_m.group(1)
+        ann_id = link_m.group(2)
+        name   = _clean(link_m.group(3))
 
-        if not self._in_tr:
-            return
+        tds = td_re.findall(tr_html)
+        if len(tds) < 7:
+            continue
 
-        if tag in ("td", "th"):
-            if self._in_td:
-                # Вложенный <td> — считаем для правильного закрытия
-                self._td_nest += 1
-            else:
-                self._in_td = True
-                self._td_nest = 0
-                self._td_buf = ""
-                self._href = ""
-                self._link_text = ""
-                self._in_announce_a = False
-            return
+        # TD[0]: number + lots
+        num_m = re.search(r"<strong[^>]*>(.*?)</strong>", tds[0], re.IGNORECASE | re.DOTALL)
+        number = _clean(num_m.group(1)) if num_m else _clean(tds[0])
+        lots_m = re.search(r"Лотов:\s*</b>\s*(\d+)", tds[0], re.IGNORECASE)
+        count_lots = int(lots_m.group(1)) if lots_m else 0
 
-        if not self._in_td:
-            return
+        # TD[1]: customer name
+        cust_m = re.search(
+            r"<b>\s*Организатор:\s*</b>\s*(.*?)(?:<br|</small>)",
+            tds[1], re.DOTALL | re.IGNORECASE,
+        )
+        customer = _clean(cust_m.group(1)) if cust_m else ""
 
-        if tag == "a":
-            href = attrs_dict.get("href", "")
-            if "/ru/announce/index/" in href and not self._href:
-                self._href = href
-                self._in_announce_a = True
+        # TD[5]: total sum — strip all whitespace and commas
+        total_raw = _strip_tags(tds[5])
+        total = re.sub(r"[\s\xa0 ,]", "", total_raw).strip()
 
-    def handle_endtag(self, tag: str):
-        if tag == "tbody":
-            if self._tbody_count == 1:
-                self._in_tbody = False
-                self._in_tr = False
-                self._in_td = False
-            self._tbody_count = max(0, self._tbody_count - 1)
-            return
+        rows.append({
+            "id":             ann_id,
+            "numberAnno":     number,
+            "countLots":      count_lots,
+            "nameRu":         name,
+            "customerNameRu": customer,
+            "tradeMethod":    _clean(tds[2]),
+            "startDate":      _clean_br(tds[3]),
+            "endDate":        _clean_br(tds[4]),
+            "totalSum":       total,
+            "status":         _clean(tds[6]),
+            "announceUrl":    BASE_URL + href,
+        })
 
-        if not self._in_tbody:
-            return
-
-        if tag == "tr":
-            if self._in_tr:
-                self._in_tr = False
-                if self._current_row.get("id"):
-                    self.rows.append(self._current_row)
-            return
-
-        if tag in ("td", "th") and self._in_td:
-            if self._td_nest > 0:
-                self._td_nest -= 1
-            else:
-                self._in_td = False
-                self._flush_td()
-            return
-
-        if tag == "a" and self._in_announce_a:
-            self._in_announce_a = False
-
-    def handle_data(self, data: str):
-        if self._in_td:
-            self._td_buf += data
-            if self._in_announce_a:
-                self._link_text += data
-
-    def handle_entityref(self, name: str):
-        mapping = {"nbsp": " ", "amp": "&", "lt": "<", "gt": ">", "quot": '"'}
-        ch = mapping.get(name, "")
-        if self._in_td and ch:
-            self._td_buf += ch
-            if self._in_announce_a:
-                self._link_text += ch
-
-    def handle_charref(self, name: str):
-        if self._in_td:
-            try:
-                ch = chr(int(name[1:], 16) if name.startswith("x") else int(name))
-                self._td_buf += ch
-                if self._in_announce_a:
-                    self._link_text += ch
-            except ValueError:
-                pass
+    return rows
 
 
 # ---------------------------------------------------------------------------
@@ -248,7 +168,6 @@ def fetch_page(url: str, attempt: int = 1) -> str:
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
             raw = resp.read()
-            # Try to detect encoding
             content_type = resp.headers.get("Content-Type", "")
             m = re.search(r"charset=([\w-]+)", content_type)
             encoding = m.group(1) if m else "utf-8"
@@ -290,10 +209,9 @@ def html_escape(s: str) -> str:
 def fmt_sum(s: str) -> str:
     """Форматирует сумму с разделителями тысяч."""
     try:
-        # Убираем всё нецифровое, кроме точки
         clean = re.sub(r"[^\d.]", "", s)
         val = float(clean)
-        return f"{val:,.0f}".replace(",", " ")  # narrow no-break space
+        return f"{val:,.0f}".replace(",", " ")  # thin space
     except ValueError:
         return s
 
@@ -332,15 +250,11 @@ def collect_tenders(window_from: datetime, window_to: datetime):
             )
             return all_rows, total_processed, page_num - 1, True
 
-        parser = AnnounceTableParser()
-        parser.feed(html)
-        rows = parser.rows
+        rows = parse_announce_table(html)
 
         if not rows:
-            # Таблица пустая или структура изменилась
             if page_num == 1:
-                # Сохраним debug.html
-                debug_path = os.path.join(os.path.dirname(__file__), "debug.html")
+                debug_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "debug.html")
                 with open(debug_path, "w", encoding="utf-8") as f:
                     f.write(html[:2000])
                 send_telegram(
@@ -351,13 +265,11 @@ def collect_tenders(window_from: datetime, window_to: datetime):
 
         total_processed += len(rows)
 
-        # Фильтрация по окну
         for row in rows:
             sd = parse_date(row.get("startDate", ""))
             if sd and window_from <= sd < window_to:
                 all_rows.append(row)
 
-        # Проверяем дату последней строки
         last_date = parse_date(rows[-1].get("startDate", ""))
         if last_date is None or last_date < window_from:
             break
@@ -382,11 +294,9 @@ def categorize(row: dict) -> str | None:
     name_lower = row.get("nameRu", "").lower()
     status = row.get("status", "").lower()
 
-    # Исключение: отменено
     if "отменен" in status:
         return None
 
-    # Исключение: канцелярские товары без других ключей
     if "канцелярские товары" in name_lower:
         has_other = (
             match_keywords(name_lower, CONSTRUCTION_KEYWORDS)
@@ -396,7 +306,6 @@ def categorize(row: dict) -> str | None:
         if not has_other:
             return None
 
-    # Приоритет: Строительство → Цифровая техника → Оргтехника
     if match_keywords(name_lower, CONSTRUCTION_KEYWORDS):
         return "construction"
 
@@ -405,7 +314,6 @@ def categorize(row: dict) -> str | None:
 
     office_hits = match_keywords(name_lower, OFFICE_KEYWORDS)
     if office_hits:
-        # Исключение расходников: бюджет < 100 000 и только {картридж, тонер, бумага}
         try:
             total = float(re.sub(r"[^\d.]", "", row.get("totalSum", "0") or "0"))
         except ValueError:
@@ -475,7 +383,6 @@ def build_category_block(
     if not rows:
         return ""
     lines = [f"<b>{icon} {label} — {len(rows)}</b>"]
-    deadline_48h = now + timedelta(hours=48)
     for i, row in enumerate(rows, 1):
         name = html_escape(row.get("nameRu", "—"))
         customer = html_escape(row.get("customerNameRu", "—"))
@@ -519,7 +426,6 @@ def build_messages(
     office_block = build_category_block("Оргтехника", "🖨", office, now)
     digital_block = build_category_block("Цифровая техника", "💻", digital, now)
 
-    # Закрываются в ближайшие 48 часов
     deadline_48h = now + timedelta(hours=48)
     closing_soon = []
     for row in construction + digital + office:
@@ -538,10 +444,8 @@ def build_messages(
 
     footer = f"Всего обработано {total_processed}, релевантных {total_relevant}."
 
-    # Собираем блоки
     blocks = [b for b in [construction_block, office_block, digital_block, closing_block] if b]
 
-    # Нарезаем на сообщения по 4000 символов
     messages: list[str] = []
     current = header
     for block in blocks:
@@ -551,7 +455,6 @@ def build_messages(
             current = block
         else:
             current = candidate
-    # footer
     candidate = current + "\n\n" + footer
     if len(candidate) > MAX_MSG_LEN:
         messages.append(current)
@@ -574,12 +477,10 @@ def main():
 
     print(f"Окно: {window_from} — {window_to}")
 
-    # Шаг 3: сбор
     print("Загрузка страниц goszakup…")
     rows, total_processed, pages_read, truncated = collect_tenders(window_from, window_to)
     print(f"  В окне: {len(rows)} объявлений (страниц прочитано: {pages_read})")
 
-    # Шаг 4–5: категоризация и сортировка
     construction, digital, office = [], [], []
     for row in rows:
         cat = categorize(row)
@@ -603,7 +504,6 @@ def main():
     total_relevant = len(construction) + len(digital) + len(office)
     print(f"  Строительство: {len(construction)}, Цифровая: {len(digital)}, Оргтехника: {len(office)}")
 
-    # Шаг 6–7: отправка
     if total_relevant == 0:
         send_messages([
             f"Сегодня релевантных тендеров не найдено. Всего проверено: {total_processed}."
@@ -616,7 +516,6 @@ def main():
         )
         send_messages(msgs)
 
-    # Шаг «в самом конце»: last_run.txt + коммит
     last_run_line = (
         f"{now.strftime('%Y-%m-%d %H:%M')} Asia/Almaty | "
         f"обработано {total_processed} | "
@@ -628,12 +527,10 @@ def main():
         f.write(last_run_line + "\n")
     print(f"last_run.txt: {last_run_line}")
 
-    # Git commit
     commit_date = now.strftime("%Y-%m-%d")
     commit_msg = f"routine: daily run {commit_date}"
     repo_dir = os.path.dirname(os.path.abspath(__file__))
     subprocess.run(["git", "-C", repo_dir, "add", "last_run.txt"], check=False)
-    # Добавим debug.html если был создан
     debug_path = os.path.join(repo_dir, "debug.html")
     if os.path.exists(debug_path):
         subprocess.run(["git", "-C", repo_dir, "add", "debug.html"], check=False)
