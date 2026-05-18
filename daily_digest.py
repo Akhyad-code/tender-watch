@@ -86,16 +86,17 @@ class AnnounceTableParser(HTMLParser):
     def __init__(self):
         super().__init__()
         self.rows: list[dict] = []
+        self._tbody_opens = 0   # how many top-level <tbody> have been entered
+        self._tbody_depth = 0   # current <tbody> nesting depth
         self._in_tbody = False
-        self._tbody_count = 0   # сколько вложенных <tbody> открыто
         self._in_tr = False
         self._in_td = False
-        self._td_nest = 0       # вложенные <td> внутри текущего <td>
+        self._td_nest = 0
         self._td_index = 0
         self._current_row: dict = {}
         self._td_buf = ""
         self._href = ""
-        self._link_text = ""    # текст из <a href=announce> внутри td
+        self._link_text = ""
         self._in_announce_a = False
 
     # -- helpers -------------------------------------------------------------
@@ -112,44 +113,49 @@ class AnnounceTableParser(HTMLParser):
     def _process_td(self, idx: int, text: str, href: str, link_text: str):
         row = self._current_row
         if idx == 0:
+            # Column 0: <strong>numberAnno</strong> … <small>Лотов: N</small>
+            m_num = re.search(r"([\w\d][\w\d\-]*)", text)
+            row["numberAnno"] = m_num.group(1).strip() if m_num else ""
+            m_lots = re.search(r"Лотов\s*:?\s*(\d+)", text)
+            row["countLots"] = int(m_lots.group(1)) if m_lots else 0
+        elif idx == 1:
+            # Column 1: <a href="/ru/announce/index/{id}">nameRu</a>
+            #            <small>Организатор: customerNameRu</small>
             if href:
                 m = re.search(r"/ru/announce/index/(\d+)", href)
                 if m:
                     row["id"] = m.group(1)
                     row["announceUrl"] = BASE_URL + href
-            row["nameRu"] = link_text.strip() if link_text else text.split("Лотов")[0].strip()
-            m_lots = re.search(r"Лотов\s*:\s*(\d+)", text)
-            row["countLots"] = int(m_lots.group(1)) if m_lots else 0
-            m_num = re.match(r"([\w\d\-]+)\s+Лотов", text)
-            row["numberAnno"] = m_num.group(1).strip() if m_num else ""
-            m_cust = re.search(r"Организатор\s*:\s*(.+?)(?:\s{2,}|$)", text)
+            row["nameRu"] = link_text.strip() if link_text else ""
+            m_cust = re.search(r"Организатор\s*:\s*(.+)", text)
             row["customerNameRu"] = m_cust.group(1).strip() if m_cust else ""
-        elif idx == 1:
-            row["tradeMethod"] = text
         elif idx == 2:
-            row["startDate"] = text
+            row["tradeMethod"] = text
         elif idx == 3:
-            row["endDate"] = text
+            row["startDate"] = text
         elif idx == 4:
-            row["totalSum"] = re.sub(r"[\s,\xa0  ]", "", text)
+            row["endDate"] = text
         elif idx == 5:
+            row["totalSum"] = re.sub(r"[\s,\xa0\u00a0\u202f]", "", text)
+        elif idx == 6:
             row["status"] = text
-
     # -- SAX callbacks -------------------------------------------------------
 
     def handle_starttag(self, tag: str, attrs):
         attrs_dict = dict(attrs)
 
         if tag == "tbody":
-            self._tbody_count += 1
-            if self._tbody_count == 1:
-                self._in_tbody = True
+            self._tbody_depth += 1
+            if self._tbody_depth == 1:  # top-level tbody
+                self._tbody_opens += 1
+                if self._tbody_opens == 2:
+                    self._in_tbody = True
             return
 
         if not self._in_tbody:
             return
 
-        if tag == "tr" and self._tbody_count == 1:
+        if tag == "tr" and self._tbody_depth == 1 and self._tbody_opens == 2:
             self._in_tr = True
             self._current_row = {}
             self._td_index = 0
@@ -174,6 +180,10 @@ class AnnounceTableParser(HTMLParser):
         if not self._in_td:
             return
 
+        if tag == "br":
+            self._td_buf += " "
+            return
+
         if tag == "a":
             href = attrs_dict.get("href", "")
             if "/ru/announce/index/" in href and not self._href:
@@ -182,11 +192,11 @@ class AnnounceTableParser(HTMLParser):
 
     def handle_endtag(self, tag: str):
         if tag == "tbody":
-            if self._tbody_count == 1:
+            if self._tbody_depth == 1 and self._tbody_opens == 2:
                 self._in_tbody = False
                 self._in_tr = False
                 self._in_td = False
-            self._tbody_count = max(0, self._tbody_count - 1)
+            self._tbody_depth = max(0, self._tbody_depth - 1)
             return
 
         if not self._in_tbody:
@@ -243,7 +253,14 @@ def fetch_page(url: str, attempt: int = 1) -> str:
     """Загружает страницу; при 5xx/таймауте — одна повторная попытка."""
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "Mozilla/5.0 (compatible; tender-watch/1.0)"},
+        headers={
+            "User-Agent": (
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+            ),
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "ru-RU,ru;q=0.9",
+        },
     )
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
@@ -316,6 +333,7 @@ def collect_tenders(window_from: datetime, window_to: datetime):
       (all_rows_in_window, total_processed, pages_read, truncated)
     """
     all_rows: list[dict] = []
+    seen_ids: set[str] = set()
     total_processed = 0
     truncated = False
 
@@ -351,19 +369,20 @@ def collect_tenders(window_from: datetime, window_to: datetime):
 
         total_processed += len(rows)
 
-        # Фильтрация по окну
+        # Фильтрация по окну (с дедупликацией по ID)
         for row in rows:
+            rid = row.get("id", "")
+            if rid in seen_ids:
+                continue
+            seen_ids.add(rid)
             sd = parse_date(row.get("startDate", ""))
             if sd and window_from <= sd < window_to:
                 all_rows.append(row)
 
-        # Проверяем дату последней строки
-        last_date = parse_date(rows[-1].get("startDate", ""))
-        if last_date is None or last_date < window_from:
-            break
-
+        # Страница прочитана — проверяем, достигли ли потолка
         if page_num == MAX_PAGES:
             truncated = True
+            break
 
         time.sleep(PAUSE_BETWEEN_PAGES)
 
