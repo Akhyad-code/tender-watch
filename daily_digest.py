@@ -120,9 +120,9 @@ class AnnounceTableParser(HTMLParser):
             row["nameRu"] = link_text.strip() if link_text else text.split("Лотов")[0].strip()
             m_lots = re.search(r"Лотов\s*:\s*(\d+)", text)
             row["countLots"] = int(m_lots.group(1)) if m_lots else 0
-            m_num = re.match(r"([\w\d\-]+)\s+Лотов", text)
+            m_num = re.search(r"([\w\d][\w\d\-]*)\s+Лотов", text)
             row["numberAnno"] = m_num.group(1).strip() if m_num else ""
-            m_cust = re.search(r"Организатор\s*:\s*(.+?)(?:\s{2,}|$)", text)
+            m_cust = re.search(r"Организатор\s*:\s*(.+)", text)
             row["customerNameRu"] = m_cust.group(1).strip() if m_cust else ""
         elif idx == 1:
             row["tradeMethod"] = text
@@ -239,6 +239,19 @@ class AnnounceTableParser(HTMLParser):
 # Вспомогательные функции
 # ---------------------------------------------------------------------------
 
+def _detect_encoding(raw: bytes, content_type: str) -> str:
+    """Определяет кодировку: сначала из Content-Type, затем из meta charset."""
+    m = re.search(r"charset=([\w-]+)", content_type)
+    if m:
+        return m.group(1)
+    # Fallback: ищем <meta charset="..."> или <meta http-equiv="Content-Type" content="...charset=...">
+    head = raw[:4096].decode("ascii", errors="replace")
+    m = re.search(r'<meta[^>]+charset=["\']?([\w-]+)', head, re.IGNORECASE)
+    if m:
+        return m.group(1)
+    return "utf-8"
+
+
 def fetch_page(url: str, attempt: int = 1) -> str:
     """Загружает страницу; при 5xx/таймауте — одна повторная попытка."""
     req = urllib.request.Request(
@@ -248,10 +261,8 @@ def fetch_page(url: str, attempt: int = 1) -> str:
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
             raw = resp.read()
-            # Try to detect encoding
             content_type = resp.headers.get("Content-Type", "")
-            m = re.search(r"charset=([\w-]+)", content_type)
-            encoding = m.group(1) if m else "utf-8"
+            encoding = _detect_encoding(raw, content_type)
             try:
                 return raw.decode(encoding)
             except (LookupError, UnicodeDecodeError):
@@ -470,12 +481,10 @@ def build_category_block(
     label: str,
     icon: str,
     rows: list[dict],
-    now: datetime,
 ) -> str:
     if not rows:
         return ""
     lines = [f"<b>{icon} {label} — {len(rows)}</b>"]
-    deadline_48h = now + timedelta(hours=48)
     for i, row in enumerate(rows, 1):
         name = html_escape(row.get("nameRu", "—"))
         customer = html_escape(row.get("customerNameRu", "—"))
@@ -515,9 +524,9 @@ def build_messages(
     if truncated:
         header += "\n⚠ Выборка усечена: достигнут лимит 30 страниц."
 
-    construction_block = build_category_block("Строительство", "🏗", construction, now)
-    office_block = build_category_block("Оргтехника", "🖨", office, now)
-    digital_block = build_category_block("Цифровая техника", "💻", digital, now)
+    construction_block = build_category_block("Строительство", "🏗", construction)
+    office_block = build_category_block("Оргтехника", "🖨", office)
+    digital_block = build_category_block("Цифровая техника", "💻", digital)
 
     # Закрываются в ближайшие 48 часов
     deadline_48h = now + timedelta(hours=48)
