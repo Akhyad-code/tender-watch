@@ -75,34 +75,40 @@ CONSUMABLE_ONLY_KEYWORDS = {"картридж", "тонер", "бумага"}
 # ---------------------------------------------------------------------------
 
 class AnnounceTableParser(HTMLParser):
-    """Парсит HTML-страницу goszakup и извлекает строки таблицы объявлений."""
+    """Парсит HTML-страницу goszakup и извлекает строки таблицы объявлений.
 
-    # HTML void elements — не имеют закрывающего тега
-    VOID_TAGS = frozenset([
-        "area", "base", "br", "col", "embed", "hr", "img", "input",
-        "link", "meta", "param", "source", "track", "wbr",
-    ])
+    Структура таблицы (2-й tbody на странице):
+      td[0]: numberAnno (<strong>) + countLots (Лотов:)
+      td[1]: nameRu (<a href=/ru/announce/index/ID>) + customerNameRu (Организатор:)
+      td[2]: tradeMethod
+      td[3]: startDate  (дата<br>время)
+      td[4]: endDate    (дата<br>время)
+      td[5]: totalSum   (<strong>сумма</strong>)
+      td[6]: status
+    """
 
     def __init__(self):
         super().__init__()
         self.rows: list[dict] = []
-        self._in_tbody = False
-        self._tbody_count = 0   # сколько вложенных <tbody> открыто
+        self._tbody_depth = 0        # глубина вложенности <tbody>
+        self._top_tbody_count = 0    # сколько верхнеуровневых <tbody> открыто
+        self._in_announce_tbody = False  # внутри 2-го (объявленческого) tbody
         self._in_tr = False
         self._in_td = False
-        self._td_nest = 0       # вложенные <td> внутри текущего <td>
+        self._td_nest = 0
         self._td_index = 0
         self._current_row: dict = {}
         self._td_buf = ""
         self._href = ""
-        self._link_text = ""    # текст из <a href=announce> внутри td
+        self._link_text = ""
         self._in_announce_a = False
 
     # -- helpers -------------------------------------------------------------
 
     def _flush_td(self):
         text = re.sub(r"\s+", " ", self._td_buf).strip()
-        self._process_td(self._td_index, text, self._href, self._link_text)
+        link_text = re.sub(r"\s+", " ", self._link_text).strip()
+        self._process_td(self._td_index, text, self._href, link_text)
         self._td_buf = ""
         self._href = ""
         self._link_text = ""
@@ -112,27 +118,32 @@ class AnnounceTableParser(HTMLParser):
     def _process_td(self, idx: int, text: str, href: str, link_text: str):
         row = self._current_row
         if idx == 0:
+            m_num = re.match(r"([\w\d\-]+)\s+Лотов", text)
+            if m_num:
+                row["numberAnno"] = m_num.group(1).strip()
+            else:
+                m_any = re.match(r"[\w\d\-]+", text)
+                row["numberAnno"] = m_any.group() if m_any else ""
+            m_lots = re.search(r"Лотов\s*:\s*(\d+)", text)
+            row["countLots"] = int(m_lots.group(1)) if m_lots else 0
+        elif idx == 1:
             if href:
                 m = re.search(r"/ru/announce/index/(\d+)", href)
                 if m:
                     row["id"] = m.group(1)
                     row["announceUrl"] = BASE_URL + href
-            row["nameRu"] = link_text.strip() if link_text else text.split("Лотов")[0].strip()
-            m_lots = re.search(r"Лотов\s*:\s*(\d+)", text)
-            row["countLots"] = int(m_lots.group(1)) if m_lots else 0
-            m_num = re.match(r"([\w\d\-]+)\s+Лотов", text)
-            row["numberAnno"] = m_num.group(1).strip() if m_num else ""
-            m_cust = re.search(r"Организатор\s*:\s*(.+?)(?:\s{2,}|$)", text)
-            row["customerNameRu"] = m_cust.group(1).strip() if m_cust else ""
-        elif idx == 1:
-            row["tradeMethod"] = text
+            row["nameRu"] = link_text if link_text else text.split("Организатор")[0].strip()
+            m_cust = re.search(r"Организатор\s*:\s*(.+)", text, re.DOTALL)
+            row["customerNameRu"] = re.sub(r"\s+", " ", m_cust.group(1)).strip() if m_cust else ""
         elif idx == 2:
-            row["startDate"] = text
+            row["tradeMethod"] = text
         elif idx == 3:
-            row["endDate"] = text
+            row["startDate"] = text
         elif idx == 4:
-            row["totalSum"] = re.sub(r"[\s,\xa0  ]", "", text)
+            row["endDate"] = text
         elif idx == 5:
+            row["totalSum"] = re.sub(r"[^\d.]", "", text)
+        elif idx == 6:
             row["status"] = text
 
     # -- SAX callbacks -------------------------------------------------------
@@ -141,15 +152,21 @@ class AnnounceTableParser(HTMLParser):
         attrs_dict = dict(attrs)
 
         if tag == "tbody":
-            self._tbody_count += 1
-            if self._tbody_count == 1:
-                self._in_tbody = True
+            if self._tbody_depth == 0:
+                self._top_tbody_count += 1
+                if self._top_tbody_count == 2:
+                    self._in_announce_tbody = True
+            self._tbody_depth += 1
             return
 
-        if not self._in_tbody:
+        if not self._in_announce_tbody:
             return
 
-        if tag == "tr" and self._tbody_count == 1:
+        if tag == "br" and self._in_td:
+            self._td_buf += " "
+            return
+
+        if tag == "tr" and self._tbody_depth == 1:
             self._in_tr = True
             self._current_row = {}
             self._td_index = 0
@@ -160,7 +177,6 @@ class AnnounceTableParser(HTMLParser):
 
         if tag in ("td", "th"):
             if self._in_td:
-                # Вложенный <td> — считаем для правильного закрытия
                 self._td_nest += 1
             else:
                 self._in_td = True
@@ -182,14 +198,14 @@ class AnnounceTableParser(HTMLParser):
 
     def handle_endtag(self, tag: str):
         if tag == "tbody":
-            if self._tbody_count == 1:
-                self._in_tbody = False
+            self._tbody_depth = max(0, self._tbody_depth - 1)
+            if self._tbody_depth == 0 and self._in_announce_tbody:
+                self._in_announce_tbody = False
                 self._in_tr = False
                 self._in_td = False
-            self._tbody_count = max(0, self._tbody_count - 1)
             return
 
-        if not self._in_tbody:
+        if not self._in_announce_tbody:
             return
 
         if tag == "tr":
@@ -233,6 +249,8 @@ class AnnounceTableParser(HTMLParser):
                     self._link_text += ch
             except ValueError:
                 pass
+
+
 
 
 # ---------------------------------------------------------------------------
